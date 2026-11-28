@@ -1,1 +1,12 @@
-{"name":"afk","main":"server.js"}   
+{
+  "name": "skycastle-afk",
+  "version": "1.0.0",
+  "description": "SkyCastle AFK + auto-renewal",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
