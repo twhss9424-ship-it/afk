@@ -1,0 +1,8 @@
+FROM node:20-bookworm-slim
+WORKDIR /app
+COPY package.json ./
+# installs playwright + Chromium + the Linux libraries Chromium needs
+RUN npm install --omit=dev && npx playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*
+COPY server.js ./
+ENV NODE_ENV=production
+CMD ["node", "server.js"]
