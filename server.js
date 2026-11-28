@@ -16,18 +16,18 @@ const http = require('http');
 const https = require('https');
 
 const TOKEN = process.env.REMEMBER_TOKEN;
-const HOST = 'panel.skycastle.us';
-const BASE = `https://${HOST}`;
+const BASE = (process.env.PANEL_BASE || 'https://panel.skycastle.us').replace(/\/$/, '');
+const HOST = new URL(BASE).hostname;
 const PORT = process.env.PORT || 10000;
 const AFK_URL_ENV = process.env.AFK_URL || '';
 const RENEW_DAYS_BEFORE = parseInt(process.env.RENEW_DAYS_BEFORE || '1', 10);
 const RENEW_HOURS_BEFORE = parseFloat(process.env.RENEW_HOURS_BEFORE || '2');
 const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
 
-const AFK_TICK_MS = 30 * 1000;
+const AFK_TICK_MS = (parseInt(process.env.AFK_TICK_SEC || '30', 10) || 30) * 1000;
 const RENEW_CHECK_MS = 15 * 60 * 1000;
 const BROWSER_RESTART_MS = 3 * 60 * 60 * 1000;
-const PAGE_WORK_STALE_MS = 150 * 1000; // if the page itself hasn't pinged /work for this long, we ping it ourselves
+const PAGE_WORK_STALE_MS = (parseInt(process.env.PAGE_WORK_STALE_SEC || '150', 10) || 150) * 1000; // if the page itself hasn't pinged /work for this long, we ping it ourselves
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 
 const STATUS_PATH = '/api/user/billingafk/status';
@@ -188,12 +188,12 @@ function findApiServer(list, name, cardCount) {
 }
 
 function fmtHours(h) {
-  const a = Math.abs(h);
-  const txt = `${Math.floor(a)}h ${Math.round((a % 1) * 60)}m`;
+  const mins = Math.round(Math.abs(h) * 60);
+  const txt = `${Math.floor(mins / 60)}h ${mins % 60}m`;
   return h < 0 ? `${txt} OVERDUE` : txt;
 }
 
-const RENEW_BTN_RE = /\d+\s*credits?\s*[·•|\-–—]\s*(?:in\s+)?\d+\s*(?:days?|hours?|hrs?|d|h)\b/i; // "1 credit · 3 days" / "1 credits · in 36h"
+const RENEW_BTN_RE = /\d+\s*credits?\W{1,6}(?:in\s+)?\d+\s*(?:days?|hours?|hrs?|d|h)\b/i; // "1 credit · 3 days" / "1 credits · in 36h" (separator can be any symbol)
 
 // ==================== BROWSER ====================
 let browser = null;
@@ -206,6 +206,7 @@ let ticking = false;
 let renewing = false;
 let lastStartClick = 0;
 let lastPageWork = 0;
+let afkStartedAt = 0;
 let lastPageWorkStatus = null;
 let lastFallbackWork = 0;
 let loggedServerFields = false;
@@ -213,14 +214,33 @@ let fallbackCount = 0;
 const renewAttempts = {}; // name → timestamp (guards against repeatedly spending credits)
 
 async function initBrowser() {
-  const { chromium } = require('playwright');
+  // Keep the downloaded browser inside node_modules, so it survives from Render's build step to runtime
+  if (!process.env.PLAYWRIGHT_BROWSERS_PATH) process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
+  let chromium;
+  try {
+    ({ chromium } = require('playwright'));
+  } catch (e) {
+    log('[START] ❌ The "playwright" package is not installed → put package.json (with playwright + postinstall) next to server.js and redeploy');
+    throw e;
+  }
   log('[BROWSER] Launching...');
   if (browser) { try { await browser.close(); } catch (e) {} }
 
-  browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-extensions', '--mute-audio', '--no-first-run']
-  });
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-extensions', '--mute-audio', '--no-first-run']
+    });
+  } catch (e) {
+    if (/Executable doesn't exist/i.test(e.message)) {
+      log('[START] ❌ Chromium was not downloaded → package.json needs the "postinstall" script; redeploy with "Clear build cache & deploy"');
+    } else if (/shared libraries|Host system is missing dependencies|libnss|libgbm/i.test(e.message)) {
+      log('[START] ❌ This host is missing Linux libraries Chromium needs → use the Docker runtime (Dockerfile is in the bundle)');
+    } else {
+      log(`[START] ❌ Browser failed to launch: ${String(e.message).split('\n')[0]}`);
+    }
+    throw e;
+  }
   context = await browser.newContext({ userAgent: UA, viewport: { width: 1280, height: 720 } });
 
   // images/fonts/media aren't needed → saves RAM and bandwidth on small hosts
@@ -229,7 +249,7 @@ async function initBrowser() {
     return t === 'image' || t === 'media' || t === 'font' ? route.abort() : route.continue();
   });
 
-  await context.addCookies([{ name: 'remember_token', value: TOKEN, domain: HOST, path: '/', secure: true, httpOnly: true }]);
+  await context.addCookies([{ name: 'remember_token', value: TOKEN, domain: HOST, path: '/', secure: BASE.startsWith('https'), httpOnly: true }]);
   browserStartTime = Date.now();
   log('[BROWSER] Ready');
 }
@@ -356,6 +376,7 @@ async function startAFK() {
     });
 
     await afkPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    afkStartedAt = Date.now();
     await waitForText(afkPage, /afk|earn|credit/i, 20000);
     await afkPage.waitForTimeout(3000);
 
@@ -435,7 +456,7 @@ async function afkTick() {
     }
 
     // If the page itself isn't sending heartbeats, send them from here (≥65s apart, the server's rate limit)
-    const pageStale = Date.now() - lastPageWork > PAGE_WORK_STALE_MS;
+    const pageStale = Date.now() - Math.max(lastPageWork, afkStartedAt) > PAGE_WORK_STALE_MS;
     if (active !== false && pageStale && Date.now() - lastFallbackWork > 65000) {
       lastFallbackWork = Date.now();
       fallbackCount++;
@@ -504,7 +525,7 @@ async function grabMessages(page) {
   const st = await getPageState(page).catch(() => ({ text: '' }));
   return st.text
     .split('\n').map((l) => l.trim())
-    .filter((l) => l.length > 3 && l.length < 140 && /(renew|success|insufficient|not enough|failed|error|credit|already|too early)/i.test(l))
+    .filter((l) => l.length > 3 && l.length < 140 && !/^[A-Z ]{3,14}$/.test(l) && /(renew|success|insufficient|not enough|failed|error|credit|already|too early)/i.test(l))
     .slice(0, 6);
 }
 
