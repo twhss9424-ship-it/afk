@@ -1,25 +1,8 @@
-FROM mcr.microsoft.com/playwright:v1.49.1-jammy
-
+FROM node:20-bookworm-slim
 WORKDIR /app
-
-# Copy package files first for better layer caching
-COPY package.json package-lock.json* ./
-
-# Install production deps only
-RUN npm ci --omit=dev || npm install --omit=dev
-
-# Keep browsers inside node_modules (matches your code)
-ENV PLAYWRIGHT_BROWSERS_PATH=0
-
-# Install only Chromium (smaller + faster)
-RUN npx playwright install chromium
-
-# Copy application code
+COPY package.json ./
+# installs playwright + Chromium + the Linux libraries Chromium needs
+RUN npm install --omit=dev && npx playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/*
 COPY server.js ./
-
 ENV NODE_ENV=production
-
-# Render injects PORT; your code already uses process.env.PORT || 10000
-EXPOSE 10000
-
 CMD ["node", "server.js"]
