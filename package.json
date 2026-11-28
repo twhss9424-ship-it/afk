@@ -4,10 +4,9 @@
   "description": "SkyCastle AFK + auto-renewal",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "postinstall": "PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install chromium"
+    "start": "node server.js"
   },
   "dependencies": {
-    "playwright": "^1.49.0"
+    "playwright": "1.49.1"
   }
 }
