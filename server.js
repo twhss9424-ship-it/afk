@@ -5,7 +5,7 @@
  *   REMEMBER_TOKEN            (required) value of the `remember_token` cookie
  *   AFK_URL                   optional: full URL of the AFK Earnings page (auto-detected from the sidebar if unset)
  *   RENEW_HOURS_BEFORE        renew when this many hours (or fewer) are left (default 2) — needs exact times from the panel API
- *   RENEW_DAYS_BEFORE         fallback when only a date (no time) is available: renew this many days before (default 1)
+ *   DATE_ONLY_MARGIN_H        when only a date (no time of day) is exposed: safety margin in hours (default 12)
  *   RENEW_DRY_RUN=true        log what would be renewed, but never click
  *   DISCORD_AFK_WEBHOOK       optional: AFK logs → Discord
  *   DISCORD_RENEWAL_WEBHOOK   optional: renewal logs → Discord
@@ -14,6 +14,8 @@
  */
 const http = require('http');
 const https = require('https');
+const fs = require('fs');
+const { spawn } = require('child_process');
 
 const TOKEN = process.env.REMEMBER_TOKEN;
 const BASE = (process.env.PANEL_BASE || 'https://panel.skycastle.us').replace(/\/$/, '');
@@ -22,6 +24,8 @@ const PORT = process.env.PORT || 10000;
 const AFK_URL_ENV = process.env.AFK_URL || '';
 const RENEW_DAYS_BEFORE = parseInt(process.env.RENEW_DAYS_BEFORE || '1', 10);
 const RENEW_HOURS_BEFORE = parseFloat(process.env.RENEW_HOURS_BEFORE || '2');
+// If the panel only shows a DATE (no time of day), assume the real expiry could be up to this many hours earlier than that date starts (timezone uncertainty)
+const DATE_ONLY_MARGIN_H = parseFloat(process.env.DATE_ONLY_MARGIN_H || '12');
 const RENEW_DRY_RUN = process.env.RENEW_DRY_RUN === 'true';
 
 const AFK_TICK_MS = (parseInt(process.env.AFK_TICK_SEC || '30', 10) || 30) * 1000;
@@ -160,15 +164,20 @@ function extractDue(srv, now = Date.now()) {
       if (sane(ms)) return { ms, key };
     }
   }
-  for (const h of holders) {
-    for (const [k, v] of Object.entries(h)) {
-      if (/(renew|due)/i.test(k)) {
+  const deep = (o, depth, path) => {
+    if (!o || typeof o !== 'object' || depth > 3) return null;
+    for (const [k, v] of Object.entries(o)) {
+      if (v && typeof v === 'object') {
+        const r = deep(v, depth + 1, `${path}${k}.`);
+        if (r) return r;
+      } else if (/(renew|due|expir)/i.test(k)) {
         const ms = toMs(v);
-        if (sane(ms)) return { ms, key: k };
+        if (sane(ms)) return { ms, key: `${path}${k}` };
       }
     }
-  }
-  return null;
+    return null;
+  };
+  return deep(srv, 0, '');
 }
 
 function parseServersPayload(json) {
@@ -193,6 +202,100 @@ function fmtHours(h) {
   return h < 0 ? `${txt} OVERDUE` : txt;
 }
 
+// ---- reading the real expiry time from every clue the page exposes ----
+const MONTH_RE = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+
+// "Nov 29, 2026, 11:00 AM" / "November 29 at 23:15" / "29 Nov 2026 11:00:30"  →  ms (read as UTC)
+function parseHumanDateTime(str, now = Date.now()) {
+  const t = String(str);
+  const tm = '(\\d{1,2}):(\\d{2})(?::(\\d{2}))?\\s*([AaPp]\\.?[Mm]\\.?)?';
+  let mon, day, year, hh, mm, ss, ap;
+  let m = t.match(new RegExp(`${MONTH_RE}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?,?\\s*(?:at\\s+|@\\s*)?${tm}`, 'i'));
+  if (m) {
+    [, mon, day, year, hh, mm, ss, ap] = m;
+  } else {
+    m = t.match(new RegExp(`(\\d{1,2})(?:st|nd|rd|th)?\\s+${MONTH_RE}\\.?,?(?:\\s+(\\d{4}))?,?\\s*(?:at\\s+|@\\s*)?${tm}`, 'i'));
+    if (!m) return null;
+    [, day, mon, year, hh, mm, ss, ap] = m;
+  }
+  const mi = MONTHS.indexOf(mon.slice(0, 3).toLowerCase());
+  if (mi < 0) return null;
+  let h = +hh;
+  if (ap) {
+    const pm = /p/i.test(ap);
+    if (pm && h < 12) h += 12;
+    if (!pm && h === 12) h = 0;
+  }
+  const y = year ? +year : new Date(now).getUTCFullYear();
+  let ms = Date.UTC(y, mi, +day, h, +mm, ss ? +ss : 0);
+  if (!year && ms < now - 180 * 864e5) ms = Date.UTC(y + 1, mi, +day, h, +mm, ss ? +ss : 0);
+  return ms;
+}
+
+// "in 36h" / "in 1d 12h 5m" / "5 hours left" / "2 days remaining"  →  hours (needs "in …" or "… left/remaining")
+function parseRelativeHours(str) {
+  const UNIT = '(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)';
+  const SEQ = `((?:\\d+(?:\\.\\d+)?\\s*${UNIT}\\b[\\s,]*(?:and\\s+)?)+)`;
+  const s = String(str);
+  const m = s.match(new RegExp(`\\bin\\s+${SEQ}`, 'i')) || s.match(new RegExp(`${SEQ}\\s*(?:left|remaining)\\b`, 'i'));
+  if (!m) return null;
+  let h = 0;
+  let found = false;
+  for (const x of m[1].matchAll(/(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b/gi)) {
+    const n = +x[1];
+    const u = x[2].toLowerCase();
+    found = true;
+    h += u.startsWith('d') ? n * 24 : u.startsWith('h') ? n : n / 60;
+  }
+  return found ? h : null;
+}
+
+// Looks through clue strings (attributes, tooltips, visible lines) for the exact due moment.
+// Exact timestamps win over relative text ("in 5h", only ±1h precise).
+function bestExactTime(strings, now = Date.now()) {
+  const exact = [];
+  const rel = [];
+  const sane = (ms) => ms !== null && ms > now - 2 * 864e5 && ms < now + 60 * 864e5;
+  for (const raw of strings) {
+    const s = String(raw);
+    const via = `"${s.slice(0, 60)}"`;
+    for (const m of s.matchAll(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g)) {
+      const ms = toMs(m[0]);
+      if (sane(ms)) exact.push({ ms, via, approx: false });
+    }
+    for (const m of s.matchAll(/\b\d{10,13}\b/g)) {
+      const ms = toMs(Number(m[0]));
+      if (sane(ms)) exact.push({ ms, via, approx: false });
+    }
+    const hd = parseHumanDateTime(s, now);
+    if (sane(hd)) exact.push({ ms: hd, via, approx: false });
+    const rh = parseRelativeHours(s);
+    if (rh !== null) rel.push({ ms: now + rh * 3.6e6, via, approx: true });
+  }
+  const future = exact.filter((e) => e.ms >= now - 5 * 60e3).sort((a, b) => a.ms - b.ms);
+  if (future.length) return future[0];
+  if (exact.length) return exact.sort((a, b) => b.ms - a.ms)[0]; // all in the past → overdue
+  if (rel.length) return rel.sort((a, b) => a.ms - b.ms)[0];
+  return null;
+}
+
+// Decides whether to renew, and how soon to look again.
+//   exact  → real time left
+//   date   → only "Due Nov 29" is known: use the EARLIEST the expiry could be (date start − timezone margin)
+function decideRenewal({ exact, due, overdue, now = Date.now(), hoursBefore, marginH }) {
+  const next = (h) => (h <= 0 ? 5 * 60e3 : Math.max(5 * 60e3, Math.min(30 * 60e3, (h * 3.6e6) / 2)));
+  if (overdue) return { isDue: true, basis: 'overdue', hoursLeft: null, nextMs: 5 * 60e3 };
+  if (exact) {
+    const hoursLeft = (exact.ms - now) / 3.6e6 - (exact.approx ? 1 : 0);
+    return { isDue: hoursLeft <= hoursBefore, basis: 'exact', hoursLeft, nextMs: next(hoursLeft - hoursBefore) };
+  }
+  if (due) {
+    const hoursLeft = (due.dueMs - marginH * 3.6e6 - now) / 3.6e6;
+    return { isDue: hoursLeft <= hoursBefore, basis: 'date', hoursLeft, nextMs: next(hoursLeft - hoursBefore) };
+  }
+  return { isDue: false, basis: 'none', hoursLeft: null, nextMs: 30 * 60e3 };
+}
+
 const RENEW_BTN_RE = /\d+\s*credits?\W{1,6}(?:in\s+)?\d+\s*(?:days?|hours?|hrs?|d|h)\b/i; // "1 credit · 3 days" / "1 credits · in 36h" (separator can be any symbol)
 
 // ==================== BROWSER ====================
@@ -213,16 +316,44 @@ let loggedServerFields = false;
 let fallbackCount = 0;
 const renewAttempts = {}; // name → timestamp (guards against repeatedly spending credits)
 
-async function initBrowser() {
-  // Keep the downloaded browser inside node_modules, so it survives from Render's build step to runtime
+const PW_DIR = '/tmp/pw-runtime';
+
+function sh(cmd, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const c = spawn(cmd, { shell: true, stdio: 'inherit', env: process.env, ...opts });
+    c.on('error', reject);
+    c.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`"${cmd}" exited with code ${code}`))));
+  });
+}
+
+// Finds Playwright, and if the host doesn't have it (no package.json / build step), installs it into /tmp.
+// Async on purpose, so the HTTP health-check port keeps answering while it downloads.
+async function loadPlaywright() {
+  // 1) installed normally (package.json + postinstall)
   if (!process.env.PLAYWRIGHT_BROWSERS_PATH) process.env.PLAYWRIGHT_BROWSERS_PATH = '0';
-  let chromium;
+  try { return require('playwright'); } catch (e) {}
+
+  // 2) installed by this script on an earlier start
+  process.env.PLAYWRIGHT_BROWSERS_PATH = `${PW_DIR}/browsers`;
+  try { return require(`${PW_DIR}/node_modules/playwright`); } catch (e) {}
+
+  // 3) install it now
+  log('[BROWSER] Playwright is not installed → installing it now (first start takes 1–2 minutes)...');
   try {
-    ({ chromium } = require('playwright'));
+    fs.mkdirSync(PW_DIR, { recursive: true });
+    fs.writeFileSync(`${PW_DIR}/package.json`, '{"name":"pw-runtime","private":true}');
+    await sh('npm install playwright --no-audit --no-fund', { cwd: PW_DIR });
+    await sh('npx playwright install chromium', { cwd: PW_DIR });
+    log('[BROWSER] Playwright installed ✅');
+    return require(`${PW_DIR}/node_modules/playwright`);
   } catch (e) {
-    log('[START] ❌ The "playwright" package is not installed → put package.json (with playwright + postinstall) next to server.js and redeploy');
+    log(`[START] ❌ Automatic Playwright install failed: ${e.message}`);
     throw e;
   }
+}
+
+async function initBrowser() {
+  const { chromium } = await loadPlaywright();
   log('[BROWSER] Launching...');
   if (browser) { try { await browser.close(); } catch (e) {} }
 
@@ -241,7 +372,8 @@ async function initBrowser() {
     }
     throw e;
   }
-  context = await browser.newContext({ userAgent: UA, viewport: { width: 1280, height: 720 } });
+  // UTC + English so dates the panel formats in the browser are unambiguous for us
+  context = await browser.newContext({ userAgent: UA, viewport: { width: 1280, height: 720 }, timezoneId: 'UTC', locale: 'en-US' });
 
   // images/fonts/media aren't needed → saves RAM and bandwidth on small hosts
   await context.route('**/*', (route) => {
@@ -254,8 +386,21 @@ async function initBrowser() {
   log('[BROWSER] Ready');
 }
 
+// page.evaluate() that survives the SPA redirecting/reloading mid-call
+async function safeEval(page, fn, arg) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await page.evaluate(fn, arg);
+    } catch (e) {
+      if (attempt >= 3 || !/Execution context was destroyed|navigat/i.test(e.message)) throw e;
+      await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+  }
+}
+
 async function getPageState(page) {
-  return await page.evaluate(() => ({
+  return await safeEval(page, () => ({
     title: document.title,
     text: document.body?.innerText?.slice(0, 40000) || '',
     url: location.href
@@ -311,7 +456,7 @@ async function findAfkUrl() {
   try {
     await page.goto(`${BASE}/dashboard/servers`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await waitForText(page, /AFK Earnings/i, 20000);
-    const href = await page.evaluate(() => {
+    const href = await safeEval(page, () => {
       const a = [...document.querySelectorAll('a')].find((x) => /afk earnings/i.test(x.innerText || ''));
       return a ? a.href : null;
     });
@@ -377,6 +522,7 @@ async function startAFK() {
 
     await afkPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     afkStartedAt = Date.now();
+    await afkPage.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
     await waitForText(afkPage, /afk|earn|credit/i, 20000);
     await afkPage.waitForTimeout(3000);
 
@@ -493,9 +639,13 @@ async function afkTick() {
 }
 
 // ==================== RENEWAL ====================
-// Reads every server card that has a renewal button like "1 credit · 3 days"
+const renewState = {};            // card name → { at, ok }   our last click, and whether it was verified
+const loggedEvidence = new Set(); // cards we already printed the "what does the card expose" dump for
+
+// Reads every server card with a renewal button like "1 credit · 3 days", plus every clue on the card about
+// the EXACT due time (<time datetime>, tooltips, data-attributes, "in 5h" text)
 async function readRenewCards(page) {
-  return await page.evaluate((reSrc) => {
+  return await safeEval(page, (reSrc) => {
     const re = new RegExp(reSrc, 'i');
     const btns = [...document.querySelectorAll('button, a, [role="button"]')].filter((b) =>
       re.test((b.innerText || '').replace(/\s+/g, ' '))
@@ -510,15 +660,105 @@ async function readRenewCards(page) {
       }
       const lines = (card.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
       const skipWord = /^(live|offline|online|running|stopped|starting|suspended|expired)$/i;
+
+      const ev = new Set();
+      const add = (label, v) => {
+        v = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+        if (v && v.length <= 120) ev.add(`${label}: ${v}`);
+      };
+      card.querySelectorAll('time').forEach((t) => { add('datetime', t.getAttribute('datetime')); add('time', t.innerText); });
+      card.querySelectorAll('*').forEach((e) => {
+        for (const a of ['title', 'aria-label', 'data-tooltip', 'data-title', 'data-tip', 'data-original-title']) {
+          if (e.hasAttribute(a)) add(a, e.getAttribute(a));
+        }
+        for (const a of e.getAttributeNames()) {
+          if (/^data-/.test(a) && /(due|renew|expir|next|until|deadline|end)/i.test(a)) add(a, e.getAttribute(a));
+        }
+      });
+
+      // the element showing "Due …", so Node can hover it and read a tooltip
+      let dueEl = null;
+      for (const e of card.querySelectorAll('*')) {
+        const t = (e.innerText || '').trim();
+        if (/\bdue\b/i.test(t) && /\d/.test(t) && t.length < 80 && (!dueEl || t.length < (dueEl.innerText || '').trim().length)) dueEl = e;
+      }
+      if (dueEl) dueEl.setAttribute('data-sc-due', String(i));
+
+      const per = (b.innerText || '').match(/(\d+)\s*days?/i);
       return {
         i,
         name: lines.find((l) => !skipWord.test(l) && l.length < 40) || `server${i}`,
         text: lines.join(' | ').slice(0, 400),
+        textNoBtn: lines.filter((l) => !re.test(l)),
+        evidence: [...ev].slice(0, 25),
+        hasDueEl: !!dueEl,
+        periodDays: per ? +per[1] : null,
         btn: (b.innerText || '').trim().replace(/\s+/g, ' '),
         disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true')
       };
     });
   }, RENEW_BTN_RE.source);
+}
+
+async function readTooltip(page, i) {
+  try {
+    await page.locator(`[data-sc-due="${i}"]`).first().hover({ timeout: 3000 });
+    await page.waitForTimeout(800);
+    const texts = await safeEval(page, () =>
+      [...document.querySelectorAll('[role="tooltip"], [class*="tooltip" i], [class*="popover" i], [data-radix-popper-content-wrapper], [data-state="delayed-open"]')]
+        .map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim())
+        .filter((t) => t && t.length < 160)
+    );
+    await page.mouse.move(5, 5);
+    return texts.map((t) => `tooltip: ${t}`);
+  } catch (e) {
+    return [];
+  }
+}
+
+async function loadCards(page, logFields = true) {
+  const cards = await readRenewCards(page);
+  const apiRes = await apiCall(page, '/api/user/servers');
+  const apiServers = parseServersPayload(apiRes.json);
+  if (logFields && !loggedServerFields) {
+    loggedServerFields = true;
+    if (apiServers.length) {
+      const first = apiServers[0];
+      const dueish = Object.entries(first).filter(([k]) => /(renew|due|expire)/i.test(k)).map(([k, v]) => `${k}=${JSON.stringify(v).slice(0, 60)}`);
+      log(`[RENEW] Server API fields: ${Object.keys(first).sort().join(', ')}\n  due-related: ${dueish.join(' | ') || '(none)'}`);
+    } else {
+      log(`[RENEW] Server API gave nothing (http ${apiRes.status}) → relying on what the page shows`);
+    }
+  }
+  return { cards, apiServers };
+}
+
+// Works out the due time for one card from every source, best first: API → card attributes → tooltip → "in 5h" text → date only
+async function evaluateCard(page, card, apiServers, cardCount, allowHover = true) {
+  const now = Date.now();
+  const due = parseDue(card.text, new Date(now));
+  const overdue = /overdue|expired|suspended/i.test(card.text);
+  let exact = null;
+  const apiDue = extractDue(findApiServer(apiServers, card.name, cardCount) || {}, now);
+  if (apiDue) exact = { ms: apiDue.ms, via: `API ${apiDue.key}`, approx: false };
+  if (!exact) exact = bestExactTime([...card.evidence, ...card.textNoBtn], now);
+  let tips = [];
+  if (!exact && allowHover && card.hasDueEl) {
+    tips = await readTooltip(page, card.i);
+    if (tips.length) exact = bestExactTime(tips, now);
+  }
+  const decision = decideRenewal({ exact, due, overdue, now, hoursBefore: RENEW_HOURS_BEFORE, marginH: DATE_ONLY_MARGIN_H });
+  return { due, overdue, exact, decision, tips };
+}
+
+function describeEval(ev) {
+  const d = ev.decision;
+  if (d.basis === 'overdue') return 'OVERDUE / expired';
+  if (d.basis === 'exact') return `due in ${fmtHours(d.hoursLeft + (ev.exact.approx ? 1 : 0))} (source: ${ev.exact.via}${ev.exact.approx ? ', ≈±1h' : ''})`;
+  if (d.basis === 'date') {
+    return `only a date is exposed (${ev.due.label}) → ${d.hoursLeft >= 0 ? `earliest possible expiry in ${fmtHours(d.hoursLeft)}` : `the expiry window opened ${fmtHours(-d.hoursLeft)} ago`}`;
+  }
+  return 'no due information found';
 }
 
 async function grabMessages(page) {
@@ -543,9 +783,11 @@ async function confirmDialog(page) {
   }
 }
 
+// returns the delay (ms) until the next check
 async function checkRenewal() {
-  if (renewing || !context) return;
+  if (renewing || !context) return RENEW_CHECK_MS;
   renewing = true;
+  const nextByCard = {};
   log('[RENEW] Checking...');
   const page = await context.newPage();
   try {
@@ -554,87 +796,88 @@ async function checkRenewal() {
     await page.waitForTimeout(2500);
 
     const st = await getPageState(page);
-    if (isLoginPage(st)) { log('[RENEW] ❌ NOT LOGGED IN — update REMEMBER_TOKEN'); return; }
+    if (isLoginPage(st)) { log('[RENEW] ❌ NOT LOGGED IN — update REMEMBER_TOKEN'); return 10 * 60 * 1000; }
+    if (looksBlocked(st)) { log('[RENEW] ⚠ The panel is showing a block page (WAF/CrowdSec) for this IP'); return 10 * 60 * 1000; }
 
-    if (looksBlocked(st)) { log('[RENEW] ⚠ The panel is showing a block page (WAF/CrowdSec) for this IP'); return; }
-
-    const cards = await readRenewCards(page);
+    const { cards, apiServers } = await loadCards(page);
     if (!cards.length) {
       const lines = st.text.split('\n').map((l) => l.trim()).filter((l) => /renew|due|credit|day/i.test(l)).slice(0, 12);
       log(`[RENEW] ⚠ No renewal button found on the server list. Relevant lines: ${JSON.stringify(lines)}`);
-      return;
-    }
-
-    // The page only shows a date ("Due Nov 29"); the panel's API may have the exact time
-    const apiRes = await apiCall(page, '/api/user/servers');
-    const apiServers = parseServersPayload(apiRes.json);
-    if (!loggedServerFields) {
-      loggedServerFields = true;
-      if (apiServers.length) {
-        const first = apiServers[0];
-        const dueish = Object.entries(first).filter(([k]) => /(renew|due|expire)/i.test(k)).map(([k, v]) => `${k}=${JSON.stringify(v).slice(0, 60)}`);
-        log(`[RENEW] Server API fields: ${Object.keys(first).sort().join(', ')}\n  due-related: ${dueish.join(' | ') || '(none)'}`);
-      } else {
-        log(`[RENEW] Server API gave nothing (http ${apiRes.status}) → using the dates shown on the page`);
-      }
+      return 10 * 60 * 1000;
     }
 
     for (const card of cards) {
       const tag = `[RENEW:${card.name}]`;
-      const due = parseDue(card.text);
-      const overdue = /overdue|expired|suspended/i.test(card.text);
-      const apiDue = extractDue(findApiServer(apiServers, card.name, cards.length) || {});
-      const hoursLeft = apiDue ? (apiDue.ms - Date.now()) / 3.6e6 : null;
-      const when = apiDue
-        ? `due in ${fmtHours(hoursLeft)} (API: ${apiDue.key})`
-        : due ? `${due.label} → ${due.daysLeft}d left (date only)` : 'no due date';
-      log(`${tag} ${when} | button: "${card.btn}"${card.disabled ? ' [disabled]' : ''}`);
+      const ev = await evaluateCard(page, card, apiServers, cards.length);
+      nextByCard[card.name] = ev.decision.nextMs;
+      log(`${tag} ${describeEval(ev)} | button: "${card.btn}"${card.disabled ? ' [disabled]' : ''}`);
 
-      let isDue;
-      if (overdue) isDue = true;
-      else if (hoursLeft !== null) isDue = hoursLeft <= RENEW_HOURS_BEFORE;
-      else if (due) isDue = due.daysLeft <= RENEW_DAYS_BEFORE;
-      else { log(`${tag} ⚠ Couldn't read the due date → skipping. Card text: ${card.text}`); continue; }
-
-      if (!isDue) {
-        log(`${tag} ⏳ Not due yet (renewing at ≤ ${hoursLeft !== null ? `${RENEW_HOURS_BEFORE}h` : `${RENEW_DAYS_BEFORE}d`} left). Skipping.`);
-        continue;
+      if ((ev.decision.basis === 'date' || ev.decision.basis === 'none') && !loggedEvidence.has(card.name)) {
+        loggedEvidence.add(card.name);
+        log(`${tag} ℹ Exact time not found. Card text: ${JSON.stringify(card.text)} | clues: ${JSON.stringify(card.evidence)}${ev.tips.length ? ` | tooltip: ${JSON.stringify(ev.tips)}` : ''}`);
       }
+      if (ev.decision.basis === 'none') { log(`${tag} ⚠ Couldn't read any due date → skipping`); continue; }
+      if (!ev.decision.isDue) { log(`${tag} ⏳ Not due yet (renewing when ≤ ${RENEW_HOURS_BEFORE}h remain). Skipping.`); continue; }
       if (card.disabled) { log(`${tag} ⚠ Renew button is disabled → site not allowing renewal yet`); continue; }
-      if (Date.now() - (renewAttempts[card.name] || 0) < 3 * 3600 * 1000) {
-        log(`${tag} ⚠ Already tried to renew in the last 3h but it didn't take effect → not spending credits again yet`);
+
+      // never click twice in a row
+      const prev = renewState[card.name];
+      const periodMs = (card.periodDays || 3) * 864e5;
+      const gap = ev.overdue ? 30 * 60e3 : prev && prev.ok ? Math.max(6 * 3600e3, periodMs / 4) : 3 * 3600e3;
+      if (prev && Date.now() - prev.at < gap) {
+        log(`${tag} ⚠ Already clicked renew ${Math.round((Date.now() - prev.at) / 60000)} min ago → not clicking again yet`);
         continue;
       }
       if (RENEW_DRY_RUN) { log(`${tag} 🧪 DRY RUN — would click "${card.btn}"`); continue; }
 
-      log(`${tag} ✅ Renewal due → clicking "${card.btn}"`);
-      renewAttempts[card.name] = Date.now();
-      const fresh = (await readRenewCards(page)).find((c) => c.name === card.name) || card;
-      await page.locator(`[data-sc-renew="${fresh.i}"]`).first().click({ timeout: 10000 });
+      // Confirm from scratch before spending credits: fresh page load, fresh API data
+      log(`${tag} 🔎 Looks due → re-reading from scratch to confirm...`);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+      await waitForText(page, /renewal/i, 20000);
+      await page.waitForTimeout(6000);
+      const fresh = await loadCards(page, false);
+      const card2 = fresh.cards.find((c) => c.name === card.name);
+      if (!card2) { log(`${tag} ⚠ Card disappeared after reload → not clicking`); continue; }
+      const ev2 = await evaluateCard(page, card2, fresh.apiServers, fresh.cards.length, true);
+      const agreeing = !ev.exact || (!!ev2.exact && Math.abs(ev.exact.ms - ev2.exact.ms) <= 3 * 60e3);
+      if (!ev2.decision.isDue || !agreeing || card2.disabled) {
+        log(`${tag} ⚠ Fresh read disagrees (${describeEval(ev2)}${card2.disabled ? ', button disabled' : ''}) → NOT clicking`);
+        nextByCard[card.name] = 5 * 60e3;
+        continue;
+      }
+
+      log(`${tag} ✅ Confirmed twice: ${describeEval(ev2)} → clicking "${card2.btn}"`);
+      renewState[card.name] = { at: Date.now(), ok: false };
+      await page.locator(`[data-sc-renew="${card2.i}"]`).first().click({ timeout: 10000 });
       await page.waitForTimeout(3000);
       await confirmDialog(page);
 
       const msgs = await grabMessages(page);
       if (msgs.length) log(`${tag} Page messages:\n  ${msgs.join('\n  ')}`);
 
-      // Verify: reload and see if the due date moved forward
+      // Verify: the due time must have moved forward
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
       await waitForText(page, /renewal/i, 20000);
       await page.waitForTimeout(2500);
-      const after = (await readRenewCards(page)).find((c) => c.name === card.name);
-      const afterDue = after ? parseDue(after.text) : null;
-      const afterApi = extractDue(findApiServer(parseServersPayload((await apiCall(page, '/api/user/servers')).json), card.name, cards.length) || {});
-      const movedExact = !!(afterApi && apiDue && afterApi.ms > apiDue.ms + 3600e3);
-      const movedDate = !!(afterDue && (!due || afterDue.dueMs > due.dueMs));
-      if (movedExact || movedDate) {
-        log(`${tag} ✅ Renewed — ${afterApi ? `now due in ${fmtHours((afterApi.ms - Date.now()) / 3.6e6)}` : `${afterDue.label} (${afterDue.daysLeft}d left)`}`);
-        delete renewAttempts[card.name];
+      const v = await loadCards(page, false);
+      const card3 = v.cards.find((c) => c.name === card.name);
+      const ev3 = card3 ? await evaluateCard(page, card3, v.apiServers, v.cards.length, true) : null;
+      const movedExact = !!(ev3 && ev2.exact && ev3.exact && ev3.exact.ms > ev2.exact.ms + 3600e3);
+      const movedDate = !!(ev3 && ev2.due && ev3.due && ev3.due.dueMs > ev2.due.dueMs);
+      const clearedOverdue = !!(ev3 && ev2.overdue && !ev3.overdue);
+      if (movedExact || movedDate || clearedOverdue) {
+        log(`${tag} ✅ Renewed — ${describeEval(ev3)}`);
+        renewState[card.name].ok = true;
+        nextByCard[card.name] = ev3.decision.nextMs;
       } else {
-        log(`${tag} ⚠ Clicked, but the due date didn't change (now: ${afterApi ? fmtHours((afterApi.ms - Date.now()) / 3.6e6) : afterDue ? afterDue.label : 'unreadable'}). Not enough credits?`);
+        log(`${tag} ⚠ Clicked, but the due time didn't move (now: ${ev3 ? describeEval(ev3) : 'card not found'}). Not enough credits?`);
+        nextByCard[card.name] = 30 * 60e3;
       }
     }
+    return Math.min(RENEW_CHECK_MS, ...Object.values(nextByCard));
   } catch (e) {
     log(`[RENEW] ERROR: ${e.message}`);
+    return 10 * 60 * 1000;
   } finally {
     renewing = false;
     await page.close().catch(() => {});
@@ -645,12 +888,27 @@ async function checkRenewal() {
 async function main() {
   log(`[START] 🚀 SkyCastle bot online (renew ≤ ${RENEW_HOURS_BEFORE}h before due${RENEW_DRY_RUN ? ', DRY RUN' : ''})`);
   log(`[START] Discord logging → afk: ${DISCORD_AFK_URL ? 'ON' : 'off'} | renewal: ${DISCORD_RENEW_URL ? 'ON' : 'off'}`, { discord: false });
-  await initBrowser();
+  let ready = false;
+  for (let attempt = 1; attempt <= 5 && !ready; attempt++) {
+    try {
+      await initBrowser();
+      ready = true;
+    } catch (e) {
+      log(`[START] Browser start-up failed (attempt ${attempt}/5): ${String(e.message).split('\n')[0]}${attempt < 5 ? ' — retrying in 2 min' : ' — giving up'}`);
+      if (attempt < 5) await sleep(120000);
+    }
+  }
+  if (!ready) return;
   const ok = await startAFK();
   if (!ok) log('[AFK] Initial start failed — the 30s watchdog will keep retrying');
-  await checkRenewal();
-  setInterval(checkRenewal, RENEW_CHECK_MS);
   setInterval(afkTick, AFK_TICK_MS);
+  const renewLoop = async () => {
+    let next = RENEW_CHECK_MS;
+    try { next = await checkRenewal(); } catch (e) { log(`[RENEW] ERROR: ${e.message}`); next = 10 * 60 * 1000; }
+    log(`[RENEW] Next check in ${Math.round(next / 60000)} min`, { discord: false });
+    setTimeout(renewLoop, next);
+  };
+  renewLoop();
 }
 
 if (require.main === module) {
@@ -673,4 +931,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { parseDue, RENEW_BTN_RE, DiscordQueue, toMs, extractDue, parseServersPayload, findApiServer, fmtHours };
+module.exports = { parseDue, RENEW_BTN_RE, DiscordQueue, toMs, extractDue, parseServersPayload, findApiServer, fmtHours, parseHumanDateTime, parseRelativeHours, bestExactTime, decideRenewal };
