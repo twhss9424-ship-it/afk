@@ -432,7 +432,7 @@ async function waitForText(page, regex, timeout = 20000) {
 }
 
 // fetch() from inside the page, so it carries the real browser session
-async function apiCall(page, path, method = 'GET', fallback = false, body = {}) {
+async function apiCallOnce(page, path, method = 'GET', fallback = false, body = {}) {
   return await page.evaluate(async ({ path, method, fallback, body }) => {
     try {
       const headers = { Accept: 'application/json' };
@@ -447,6 +447,15 @@ async function apiCall(page, path, method = 'GET', fallback = false, body = {}) 
       return { status: 0, json: null, err: String(e) };
     }
   }, { path, method, fallback, body }).catch((e) => ({ status: 0, json: null, err: e.message }));
+}
+
+async function apiCall(page, path, method = 'GET', fallback = false, body = {}) {
+  for (let i = 0; ; i++) {
+    const r = await apiCallOnce(page, path, method, fallback, body);
+    if (r.status !== 0 || i >= 3 || !/Execution context was destroyed|navigat/i.test(String(r.err || ''))) return r;
+    await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(1200);
+  }
 }
 
 // ==================== AFK ====================
@@ -524,6 +533,13 @@ async function startAFK() {
     afkStartedAt = Date.now();
     await afkPage.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
     await waitForText(afkPage, /afk|earn|credit/i, 20000);
+    await afkPage
+      .waitForFunction(
+        () => [...document.querySelectorAll('button, [role="button"]')].some((b) => /\b(start|stop)\b/i.test(b.innerText || '') && !/server/i.test(b.innerText || '')),
+        null,
+        { timeout: 15000 }
+      )
+      .catch(() => {});
     await afkPage.waitForTimeout(3000);
 
     const st = await getPageState(afkPage);
@@ -884,6 +900,26 @@ async function checkRenewal() {
   }
 }
 
+
+// Render's free tier puts a web service to sleep (SIGTERM) after 15 min without inbound web traffic.
+// This pings our own public URL (Render sets RENDER_EXTERNAL_URL) so the service stays awake.
+// It can't WAKE a service that has already gone to sleep — for that, also add a free external monitor (e.g. UptimeRobot).
+function keepAlive() {
+  const target = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+  if (!target) return;
+  const every = (parseFloat(process.env.KEEPALIVE_SEC || '600') || 600) * 1000;
+  const ping = () => {
+    try {
+      const u = new URL(target);
+      const req = (u.protocol === 'http:' ? http : https).get(u, (res) => res.resume());
+      req.on('error', () => {});
+      req.setTimeout(10000, () => req.destroy());
+    } catch (e) {}
+  };
+  setInterval(ping, every);
+  log(`[START] Keep-awake ping → ${target} every ${Math.round(every / 60000)} min`, { discord: false });
+}
+
 // ==================== MAIN ====================
 async function main() {
   log(`[START] 🚀 SkyCastle bot online (renew ≤ ${RENEW_HOURS_BEFORE}h before due${RENEW_DRY_RUN ? ', DRY RUN' : ''})`);
@@ -918,6 +954,7 @@ if (require.main === module) {
   }
   const server = http.createServer((q, s) => s.end('alive'));
   server.listen(PORT, () => log(`[SERVER] listening on ${PORT}`, { discord: false }));
+  keepAlive();
 
   process.on('unhandledRejection', (e) => log(`[START] ❌ Unhandled error: ${e && e.message ? e.message : e}`));
   process.on('uncaughtException', (e) => log(`[START] ❌ Uncaught exception: ${e && e.message ? e.message : e}`));
